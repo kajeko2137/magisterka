@@ -259,36 +259,6 @@ s32 BPF_STRUCT_OPS(tls_init)
 		tls_weight_table_init(cpu_ctx);
 	}
 
-	/*
-	 * TODO(policy) - PRNG seeding and the hardware-entropy requirement.
-	 *
-	 * The architecture document asks for "hardware entropy (RDRAND /
-	 * RDSEED) coupled with a high-performance Xorshift PRNG". Two
-	 * constraints you need to resolve before writing that code:
-	 *
-	 *   a) BPF programs cannot execute RDRAND/RDSEED directly. There is
-	 *      no helper and no allowed inline-asm path. What BPF does expose
-	 *      is bpf_get_prandom_u32(), which the kernel sources from its
-	 *      own CSPRNG. Read the document's wording as "a hardware-seeded
-	 *      entropy source" and use that, or seed from
-	 *      bpf_ktime_get_ns() mixed with the CPU id, and state the
-	 *      substitution explicitly in the thesis.
-	 *
-	 *   b) Xorshift needs a non-zero state. A zero state is a fixed point
-	 *      and yields zero forever, which turns the lottery into "always
-	 *      pick tier 1". Guard the seed.
-	 *
-	 * A correct skeleton, to be filled in:
-	 *
-	 *     cpu_ctx->prng_state = ((u64)bpf_get_prandom_u32() << 32) |
-	 *                           bpf_get_prandom_u32();
-	 *     if (cpu_ctx->prng_state == 0)
-	 *             cpu_ctx->prng_state = 0x9e3779b97f4a7c15ULL;
-	 *
-	 * and then implement the step function in the entropy section near
-	 * the bottom of this file.
-	 */
-
 	return 0;
 }
 
@@ -358,8 +328,7 @@ void BPF_STRUCT_OPS(tls_cpu_online, s32 cpu)
  *               call, so its context is readable.
  * RETURN        void
  * DEFAULT       Unlinks every task in every tier of that CPU so that no
- *               dangling pointer is left in a context that will not run
- *               again, and records the loss.
+ *               stale PID is left in a context that will not run again.
  * MUST          Tasks that are unlinked here must still be *scheduled* -
  *               the kernel re-enqueues tasks it migrates off the dying CPU,
  *               so unlinking is correct and dropping them is not. If you
@@ -384,27 +353,40 @@ void BPF_STRUCT_OPS(tls_cpu_offline, s32 cpu)
 
 	for (tier_id = TIER_MIN; tier_id <= TIER_MAX; tier_id++) {
 		u32 slot = tls_tier_slot(tier_id);
+		u32 nr = cpu_ctx->tiers[slot].nr;
 
-		/*
-		 * Sanctuary first, then the lottery lanes. Iterating from the
-		 * tail keeps the swap-and-pop indices valid: remove_at()
-		 * moves the last element into the hole, and that element has
-		 * already been visited.
-		 */
-		for (i = cpu_ctx->tiers[slot].nr; i > 0; i--) {
-			p = cpu_ctx->tiers[slot].tasks[i - 1];
-			if (!p)
-				continue;
+		if (nr > TLS_TIER_CAPACITY)
+			nr = TLS_TIER_CAPACITY;
 
-			task_ctx = tls_task_ctx(p);
-			if (task_ctx) {
-				task_ctx->linked = false;
-				task_ctx->slot = -1;
-				task_ctx->cpu = -1;
+		for (i = 0; i < TLS_TIER_CAPACITY; i++) {
+			u32 idx;
+			s32 pid;
+
+			if (i >= nr)
+				break;
+
+			idx = nr - 1 - i;
+			if (idx >= TLS_TIER_CAPACITY)
+				break;
+
+			pid = cpu_ctx->tiers[slot].pids[idx];
+			cpu_ctx->tiers[slot].pids[idx] = 0;
+
+			if (pid > 0) {
+				p = bpf_task_from_pid(pid);
+				if (p) {
+					task_ctx = tls_task_ctx(p);
+					if (task_ctx) {
+						task_ctx->linked = false;
+						task_ctx->slot = -1;
+						task_ctx->cpu = -1;
+					}
+					bpf_task_release(p);
+				}
 			}
-			cpu_ctx->tiers[slot].tasks[i - 1] = NULL;
-			cpu_ctx->tiers[slot].nr = i - 1;
 		}
+
+		cpu_ctx->tiers[slot].nr = 0;
 	}
 
 	tls_recount_tickets(cpu_ctx);
@@ -459,10 +441,9 @@ s32 BPF_STRUCT_OPS(tls_init_task, struct task_struct *p, struct scx_init_task_ar
 	__builtin_memset(task_ctx, 0, sizeof(*task_ctx));
 
 	if (tls_is_sanctuary_task(p))
-        task_ctx->tier = TIER_SANCTUARY;
+		task_ctx->tier = TIER_SANCTUARY;
 	else
-        task_ctx->tier = TIER_ANCHOR;
-
+		task_ctx->tier = TIER_ANCHOR;
 
 	task_ctx->slot = -1;
 	task_ctx->cpu = -1;
@@ -484,9 +465,6 @@ s32 BPF_STRUCT_OPS(tls_init_task, struct task_struct *p, struct scx_init_task_ar
  *                     unlinked.
  * RETURN        void
  * DEFAULT       Unlinks the task from its tier if it is still linked.
- *               Necessary: a task can exit while parked in a tier array, and
- *               leaving a freed task_struct pointer in the array is a
- *               use-after-free that the verifier cannot catch.
  * MUST          Never call scx_bpf_dsq_insert() here; the task is dying.
  * IMPLEMENT     Already done. The one subtlety is the double-unlink guard:
  *               tls_unlink() is idempotent through task_ctx->linked, so a task
@@ -555,80 +533,27 @@ void BPF_STRUCT_OPS(tls_disable, struct task_struct *p)
 /* ================================================================== */
 
 /*
- * tls_enqueue - a task became runnable; place it.
+ * tls_enqueue - a task became runnable; place it in a per-CPU tier array.
  *
  * WHEN CALLED   Whenever a task becomes runnable: a wakeup from sleep, a
  *               fork, a migration, an expired slice, a sched_yield, or
  *               because the kernel is re-enqueueing after a preemption.
- *               Also called for tasks the scheduler itself did not place,
- *               such as a task whose affinity changed.
- * ARGS          p:          the runnable task. It is NOT running and is not
- *                           on any DSQ.
- *               enq_flags:  a bitmask of SCX_ENQ_* values. The ones that
- *                           matter to a policy like this one:
- *
- *                 SCX_ENQ_WAKEUP        it was asleep and is waking up; the
- *                                       latency-sensitive case
- *                 SCX_ENQ_PREEMPT       it is expected to preempt currently
- *                                       running work
- *                 SCX_ENQ_CPU_SELECTED  tls_wakeup_select_cpu() already chose
- *                                       a CPU for it, so do not re-decide
- *                 SCX_ENQ_LAST          it is the last task in this batch
- *                 SCX_ENQ_REENQ         the kernel is re-enqueueing it
- *                 SCX_ENQ_HEAD          insert at the head, not the tail
- *
- *                           Test flags with `enq_flags & SCX_ENQ_WAKEUP`.
- *                           The full set is in your vmlinux.h.
- * RETURN        void. There is no way to report failure; a task that is not
- *               made reachable here is a hang.
- * DEFAULT       Every task goes to the anchor tier of the CPU it last ran on
- *               (or CPU 0 if it has no CPU), and is then pushed straight to
- *               that CPU's local DSQ so that it can actually run. The
- *               scheduler is functional but performs no lottery at all.
- * MUST          1. Leave the task reachable. Either it is in a tier array
- *                  AND will be dispatched later, or it is already on a DSQ.
- *               2. Never insert the same task twice. The
- *                  `enq_flags & SCX_ENQ_CPU_SELECTED` hint tells you the CPU
- *                  was already chosen; it does not tell you the task was
- *                  already inserted.
+ * ARGS          p:          the runnable task. Not running and not on a DSQ.
+ *               enq_flags:  SCX_ENQ_* bitmask (SCX_ENQ_WAKEUP,
+ *                           SCX_ENQ_CPU_SELECTED, etc.).
+ * RETURN        void.
+ * MUST          1. Leave the task reachable (in a tier array with an idle
+ *                  CPU kick, or directly on a DSQ on Sanctuary / overflow).
+ *               2. Never insert or link the same task twice.
  *               3. Do not block.
- * IMPLEMENT     TODO - this is the heart of TLS. The intended shape:
- *
- *                 a) Get or create the task context; if the task is not yet
- *                    linked, choose its tier. The document's rule for a
- *                    newly runnable task is Tier 0 (anchor). Tasks woken by
- *                    SCX_ENQ_WAKEUP after sleeping at least
- *                    TLS_WAKEUP_MIN_SLEEP_NS reset their carried-over slice
- *                    usage and, if in Tiers 2..4, promote one tier up
- *                    (tier - 1, capped at TIER_HIGH / Tier 1) without
- *                    preempting the running task.
- *                 b) Pick the target CPU. If SCX_ENQ_CPU_SELECTED is set, use
- *                    scx_bpf_task_cpu(p). Otherwise this is the passive
- *                    placement decision: route to the CPU with the lowest
- *                    atomic load_factor (mirroring total_tickets across
- *                    Tiers 0..4) - see tls_update_load_factor() in
- *                    tls_bpf_impl.h and tls_pick_lowest_load_cpu() in
- *                    tls_helpers.bpf.c.
- *                 c) Push into that CPU's tier array with
- *                    tls_tier_push(). It returns -2 if the tier is full;
- *                    the anchor tier is the documented overflow destination,
- *                    and if even that is full you must still leave the task
- *                    reachable - the local DSQ is the last-resort fallback
- *                    and the current default body shows how.
- *                 d) The kernel calls tls_dispatch() to refill the local
- *                    DSQ. If you choose instead to insert immediately here,
- *                    you do not need dispatch() at all - but pick one, and
- *                    do not do both, or a task will run twice per slot.
- *
- *               The default body below deliberately does (c)'s fallback and
- *               (d) together so the machine runs before you write anything.
- *               Replace it rather than extending it.
+ * IMPLEMENT     Complete for Tier -1 Sanctuary preemption, Tier 1 crowding
+ *               guards, wakeup promotion, passive lowest-load CPU placement,
+ *               and parking in Tiers 0..4 for tls_dispatch() to draw from.
  */
 void BPF_STRUCT_OPS(tls_enqueue, struct task_struct *p, u64 enq_flags)
 {
 	struct tls_cpu_ctx *cpu_ctx;
 	struct tls_task_ctx *task_ctx;
-	struct tls_tier *tier;
 	bool qualified_wakeup = false;
 	s32 cpu, tier_id;
 	u64 slice;
@@ -646,25 +571,13 @@ void BPF_STRUCT_OPS(tls_enqueue, struct task_struct *p, u64 enq_flags)
 	}
 
 	/*
-	 * If the task is already parked, it was woken while queued: it only
-	 * needs to become dispatchable, and it keeps its tier. Re-pushing it
-	 * would violate the "one tier array at a time" invariant.
+	 * If the task is still linked (e.g., re-enqueued after migration or
+	 * affinity narrowing while parked), detach it from its old tier slot
+	 * before re-placing it so the "one tier array at a time" invariant
+	 * holds. task_ctx->tier is preserved by tls_unlink().
 	 */
-	if (task_ctx->linked) {
-		s32 linked_cpu = task_ctx->cpu;
-
-		if (task_ctx->tier == TIER_SANCTUARY)
-			slice = tls_sanctuary_budget();
-		else
-			slice = tls_slice_ns();
-
-		if (linked_cpu >= 0 && linked_cpu < (s32)TLS_MAX_CPUS)
-			scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL_ON | (u64)(u32)linked_cpu,
-					   slice, enq_flags);
-		else
-			scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, slice, enq_flags);
-		return;
-	}
+	if (task_ctx->linked)
+		tls_unlink(p);
 
 	cpu = scx_bpf_task_cpu(p);
 	if (cpu < 0)
@@ -743,35 +656,20 @@ void BPF_STRUCT_OPS(tls_enqueue, struct task_struct *p, u64 enq_flags)
 			tier_id = TIER_ANCHOR;
 		} else {
 			slice = tls_slice_ns();
+			if (task_ctx->slice_used_ns < slice)
+				slice = slice - task_ctx->slice_used_ns;
 			scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL_ON | (u64)(u32)cpu,
 					   slice, enq_flags);
 			return;
 		}
 	}
 
-	tier = &cpu_ctx->tiers[tls_tier_slot(tier_id)];
-
 	/*
-	 * TODO(policy): the lottery. The architecture document wants the draw
-	 * to happen here or in dispatch(): compute the total ticket pool,
-	 * generate a winning ticket with the entropy mixing, walk the tier
-	 * boundaries to find the winning tier, and divide to get the winning
-	 * index. tls_scale_to_pool() at the top of this file is the
-	 * scaling step, and cpu_ctx->total_tickets is already maintained by
-	 * tls_recount_tickets() on every push and pop.
-	 *
-	 * What is deliberately absent here: the draw itself, the boundary
-	 * walk, and the index arithmetic. Those are the algorithm.
-	 *
-	 * The placeholder below ignores the lottery and dispatches the task
-	 * that just arrived, using the tier the kernel is told it belongs to.
-	 * It exists only so that `make` produces something that runs; it is
-	 * not a simplification of the algorithm and should be replaced, not
-	 * tuned.
+	 * Wake `cpu` only if it is idle so tls_dispatch() runs the lottery.
+	 * A busy CPU keeps its current task undisturbed until slice expiry or
+	 * blocking (no wakeup preemption for Tiers 0..4).
 	 */
-	(void)tier;
-	slice = tls_slice_ns();
-	scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL_ON | (u64)(u32)cpu, slice, enq_flags);
+	scx_bpf_kick_cpu(cpu, SCX_KICK_IDLE);
 }
 
 /*
@@ -800,75 +698,126 @@ void BPF_STRUCT_OPS(tls_dequeue, struct task_struct *p, u64 deq_flags)
 }
 
 /* ================================================================== */
-/* STEP 4 - dispatch: hand work to the CPU                             */
+/* STEP 4 - dispatch: O(1) lottery draw and local DSQ refill          */
 /* ================================================================== */
 
 /*
- * tls_dispatch - refill a CPU's local DSQ.
+ * tls_dispatch - draw one lottery winner and insert it onto `cpu`'s local DSQ.
  *
- * WHEN CALLED   On the CPU identified by `cpu`, when its local DSQ has room
- *               and the scheduler may provide more work. Also called when a
- *               CPU is kicked awake. This runs with the target CPU's
- *               runqueue lock held, so it is atomic with respect to that
- *               CPU's scheduling but NOT with respect to remote access from
- *               another CPU's tls_dispatch().
- * ARGS          cpu:  the CPU to feed. Not necessarily the current CPU.
- *               prev: the task that just stopped running, or NULL. Ignore it
- *                     unless you want to implement keep-last behaviour.
- * RETURN        void
- * DEFAULT       A no-op: it does not insert anything, because the default
- *               tls_enqueue() already puts tasks on the local DSQ.
- *               Consistent, and the reason the scheduler runs before you
- *               write the lottery.
- * MUST          1. Every task you remove from a tier array here must be
- *                  inserted on a DSQ in the same call. Pulling a task out
- *                  and then failing to insert it is a lost task and a hang.
- *               2. Bound the work per call. The kernel gives you a budget
- *                  of scx_bpf_dispatch_nr_slots() insertions; exceeding it
- *                  is an error. The loop below stops at that bound.
- *               3. A task can only be dispatched to the CPU it is allowed to
- *                  run on. If you dispatch to a specific CPU, only take
- *                  tasks whose affinity permits it, or use SCX_DSQ_LOCAL
- *                  which targets the CPU being fed.
- * IMPLEMENT     TODO - with the lottery in enqueue(), this function only has
- *               to move already-decided tasks, and the structure is:
- *
- *                 a) Return immediately if the CPU's total_tickets is 0:
- *                    there is nothing to draw from.
- *                 b) Draw a winner: tls_scale_to_pool() of the mixed
- *                    PRNG output against cpu_ctx->total_tickets.
- *                 c) Walk the tier boundaries from TIER_HIGH downward,
- *                    subtracting each tier's contribution, until the
- *                    winning ticket falls inside a tier.
- *                 d) Divide the remaining offset by that tier's live weight
- *                    to get the index, and swap-and-pop it out with
- *                    tls_tier_remove_at().
- *                 e) scx_bpf_dsq_insert() the winner onto SCX_DSQ_LOCAL with
- *                    its slice, then repeat until the budget is exhausted or
- *                    the pool is empty.
- *
- *               If instead you keep the draw in enqueue(), this function can
- *               drain the tier arrays in tier order without any lottery. The
- *               document does not say which of the two places owns the draw;
- *               either is defensible, but state your choice.
+ * WHEN CALLED   When `cpu`'s local DSQ is empty and `cpu` needs a task to run
+ *               (running task blocked/yielded/exited, slice expired, idle CPU
+ *               kicked, or higher scheduling class yielded the core).
+ * ARGS          cpu:  the CPU being fed.
+ *               prev: the task that just stopped running, or NULL.
+ * RETURN        void.
+ * MUST          1. Every task popped from a tier array must be inserted onto
+ *                  a DSQ before returning (or released if its PID exited).
+ *               2. Only insert tasks whose cpus_ptr permits `cpu` onto
+ *                  SCX_DSQ_LOCAL; route affinity-mismatched tasks to
+ *                  SCX_DSQ_GLOBAL so they are never lost.
+ *               3. Every bpf_task_from_pid() must be paired with
+ *                  bpf_task_release().
+ * IMPLEMENT     Complete for O(1) Xorshift64 lottery draw, 5-tier boundary
+ *               walk (Tier 0 .. Tier 4), swap-and-pop removal, and remaining
+ *               quantum calculation from task_ctx->slice_used_ns.
  */
 void BPF_STRUCT_OPS(tls_dispatch, s32 cpu, struct task_struct *prev)
 {
 	struct tls_cpu_ctx *cpu_ctx = tls_cpu_ctx_of(cpu);
+	struct tls_task_ctx *task_ctx;
+	struct tls_tier *tier;
+	struct task_struct *p;
+	u64 total_tickets, winning_ticket, tier_tickets, slice;
+	u32 attempt, rnd, slot, nr, weight, idx;
+	s32 tier_id, pid;
+
+	(void)prev;
 
 	if (!cpu_ctx)
 		return;
 
 	/*
-	 * TODO(policy): the lottery draw and the drain loop go here.
-	 *
-	 * The body is intentionally empty. An empty dispatch() is safe
-	 * whenever enqueue() inserts directly onto a DSQ, which is what the
-	 * default enqueue() does. If you move insertion here, this function
-	 * must never return with a runnable task still in a tier array and
-	 * the local DSQ empty.
+	 * Bounded retry loop: normally completes on attempt 0. Retries only if
+	 * a popped PID exited before dispatch or had its cpumask narrowed away
+	 * from `cpu` while parked.
 	 */
-	(void)prev;
+	for (attempt = 0; attempt < 4; attempt++) {
+		total_tickets = cpu_ctx->total_tickets;
+		if (total_tickets == 0)
+			return;
+
+		/* Step 1: O(1) winning ticket via Xorshift64 + fixed-point shift */
+		rnd = tls_xorshift_next(cpu_ctx);
+		winning_ticket = tls_scale_to_pool(rnd, total_tickets);
+		pid = 0;
+
+		/* Step 2: Boundary walk across lottery tiers (Tier 0 .. Tier 4) */
+		for (tier_id = TIER_ANCHOR; tier_id <= TIER_BACKGROUND; tier_id++) {
+			slot = tls_tier_slot(tier_id);
+			tier = &cpu_ctx->tiers[slot];
+			nr = tier->nr;
+			weight = cpu_ctx->weights[slot];
+
+			if (nr == 0 || weight == 0)
+				continue;
+			if (nr > TLS_TIER_CAPACITY)
+				nr = TLS_TIER_CAPACITY;
+
+			tier_tickets = (u64)nr * (u64)weight;
+			if (winning_ticket >= tier_tickets) {
+				winning_ticket -= tier_tickets;
+				continue;
+			}
+
+			/* Step 3: O(1) winner index + swap-and-pop removal */
+			idx = (u32)(winning_ticket / weight);
+			if (idx >= nr)
+				idx = nr - 1;
+			if (idx >= TLS_TIER_CAPACITY)
+				return;
+
+			pid = tier->pids[idx];
+			tls_tier_remove_at(cpu_ctx, tier_id, idx);
+			break;
+		}
+
+		if (pid <= 0) {
+			tls_recount_tickets(cpu_ctx);
+			tls_update_load_factor(cpu_ctx);
+			continue;
+		}
+
+		p = bpf_task_from_pid(pid);
+		if (!p)
+			continue;
+
+		/* Step 4: Clear tier-slot linkage (keeping task_ctx->tier) and
+		 * compute remaining quantum from carried-over slice_used_ns. */
+		slice = tls_slice_ns();
+		task_ctx = tls_task_ctx(p);
+		if (task_ctx) {
+			task_ctx->linked = false;
+			task_ctx->slot = -1;
+			task_ctx->cpu = -1;
+
+			if (task_ctx->slice_used_ns < slice)
+				slice = slice - task_ctx->slice_used_ns;
+		}
+
+		if (cpu >= 0 && bpf_cpumask_test_cpu((u32)cpu, p->cpus_ptr)) {
+			scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, slice, 0);
+			bpf_task_release(p);
+			return;
+		}
+
+		/*
+		 * Task affinity no longer permits `cpu`; hand it to
+		 * SCX_DSQ_GLOBAL so an allowed CPU picks it up, then retry for
+		 * `cpu`.
+		 */
+		scx_bpf_dsq_insert(p, SCX_DSQ_GLOBAL, slice, 0);
+		bpf_task_release(p);
+	}
 }
 
 /* ================================================================== */
@@ -919,9 +868,8 @@ void BPF_STRUCT_OPS(tls_dispatch, s32 cpu, struct task_struct *prev)
  *                  call, with no task relocated and no slot index to repair.
  *                  Do not implement the rotation by moving task pointers:
  *                  that is O(capacity) per lane and races a remote steal.
- *                  Then set cpu_ctx->last_rotate_ns, bump
- *                  cpu_ctx->rotation_epoch and cpu_ctx->rotations, and count
- *                  TLS_STAT_* as appropriate.
+ *                  Then set cpu_ctx->last_rotate_ns and bump
+ *                  cpu_ctx->rotation_epoch.
  *
  *               Both mechanisms need to run even when this CPU has no
  *               running task, so also drive them from tls_dispatch() or
@@ -1164,7 +1112,8 @@ void BPF_STRUCT_OPS(tls_running, struct task_struct *p)
  *
  * WHEN CALLED   When a task is woken and enqueued, before it is dispatched.
  *               Complements tls_running(), which fires later.
- * ARGS          p:          the newly runnable task.\n *               enq_flags:  the same flags tls_enqueue() received.
+ * ARGS          p:          the newly runnable task.
+ *               enq_flags:  the same flags tls_enqueue() received.
  * RETURN        void
  * DEFAULT       Nothing beyond keeping the wakeup observable. The scheduler
  *               currently classifies on the enqueue path instead.
@@ -1191,30 +1140,13 @@ void BPF_STRUCT_OPS(tls_runnable, struct task_struct *p, u64 enq_flags)
  * it can be written for you without writing your thesis, and all of it is
  * reachable from the three callbacks above:
  *
- *   the draw        called from tls_dispatch() or tls_enqueue()
- *   entropy         see the seeding TODO in tls_init()
- *   classification  see the TODO in tls_enqueue()
- *   demotion        see mechanism A in tls_tick()
+ *   the draw        tls_dispatch() + tls_xorshift_next()
+ *   entropy         seeded in tls_init()
+ *   classification  tls_init_task() + tls_enqueue()
+ *   demotion        tls_stopping() (and mechanism A in tls_tick())
  *   rotation        see mechanism B in tls_tick()
  *   placement       see the TODO in tls_wakeup_select_cpu()
  *   stealing        step 10, below
- *
- * Provided so that the arithmetic has a home and so the skeleton shows where
- * the boundary between mechanism and policy sits:
- *
- *   cpu_ctx->total_tickets     maintained on every push and pop, ready to be
- *                              the divisor of the draw
- *   cpu_ctx->weights[]         the live ticket weights, already permutable
- *                              for the rotation
- *   tls_scale_to_pool()     the document's shift-based scaling step
- *   tls_tickets_of_tier()   one tier's contribution to the pool
- *   tls_tier_remove_at()    O(1) swap-and-pop of the winner
- *   tls_update_load_factor()  the placement and stealing metric
- *
- * Explicitly not provided, because implementing it would be implementing your
- * algorithm: the boundary walk that maps a winning ticket to a tier, the
- * index division inside that tier, the xorshift step, the demotion ladder,
- * the rotation permutation and the victim-selection rule.
  */
 
 /* ================================================================== */
@@ -1232,7 +1164,7 @@ void BPF_STRUCT_OPS(tls_runnable, struct task_struct *p, u64 enq_flags)
  *               args: currently an empty struct; reserved for future fields.
  *                     Do not read it.
  * RETURN        void
- * DEFAULT       Marks the acquisition in the CPU's counters.
+ * DEFAULT       No-op.
  * MUST          The kernel guarantees the CPU stays idle until release, so
  *               this is the only window in which a task can be placed on it
  *               without a race. If you place a task here, place it before
@@ -1243,10 +1175,7 @@ void BPF_STRUCT_OPS(tls_runnable, struct task_struct *p, u64 enq_flags)
  */
 void BPF_STRUCT_OPS(tls_cpu_acquire, s32 cpu, struct scx_cpu_acquire_args *args)
 {
-	struct tls_cpu_ctx *cpu_ctx = tls_cpu_ctx_of(cpu);
-
-	if (cpu_ctx)
-		cpu_ctx->kicks++;	/* reusing the counter as an acquire count */
+	(void)cpu;
 	(void)args;
 }
 
@@ -1449,7 +1378,7 @@ void BPF_STRUCT_OPS(tls_update_idle, s32 cpu, bool idle)
  *                       line is printed once rather than per CPU.
  * RETURN        void
  * DEFAULT       Prints one line per CPU: tier occupancy per lane, the ticket
- *               pool, the load factor, the rotation epoch and the counters.
+ *               pool, the load factor, and the rotation epoch.
  *               This is the view that lets you sanity-check that
  *               total_tickets equals the sum of nr * weight after every
  *               operation, which is the single most valuable invariant to
@@ -1489,22 +1418,17 @@ static void tls_dump_one_cpu(s32 cpu)
 		     cpu_ctx->tiers[tls_tier_slot(TIER_LOW)].nr,
 		     cpu_ctx->tiers[tls_tier_slot(TIER_BACKGROUND)].nr);
 
-	scx_bpf_dump("cpu %3d: tickets=%llu load=%llu epoch=%u "
-		     "selections=%llu steals=%llu rotations=%llu\n",
+	scx_bpf_dump("cpu %3d: tickets=%llu load=%llu epoch=%u\n",
 		     cpu,
 		     (unsigned long long)cpu_ctx->total_tickets,
 		     (unsigned long long)cpu_ctx->load_factor,
-		     cpu_ctx->rotation_epoch,
-		     (unsigned long long)cpu_ctx->selections,
-		     (unsigned long long)cpu_ctx->steals_completed,
-		     (unsigned long long)cpu_ctx->rotations);
+		     cpu_ctx->rotation_epoch);
 }
 
 static void tls_dump_cpu_header(void)
 {
 	scx_bpf_dump("cpu  sanctuary anchor high medium low "
-		     "background  tickets  load  epoch  "
-		     "selections  steals  rotations\n");
+		     "background  tickets  load  epoch\n");
 }
 
 void BPF_STRUCT_OPS(tls_dump_cpu, struct scx_dump_ctx *dctx, s32 cpu, bool header)

@@ -111,7 +111,7 @@ typedef signed long s64;
  * about every index statically and so that, in the architecture document's
  * terms, the arena stays cache-friendly.
  *
- * 512 * 8 bytes = 4 KiB per tier, 24 KiB per CPU for all six tiers.
+ * 512 * 4 bytes = 2 KiB per tier, 12 KiB per CPU for all six tiers.
  */
 #define TLS_TIER_CAPACITY	512u
 
@@ -215,13 +215,13 @@ enum tls_lane {
 struct tls_task_ctx {
 	/* Current tier id, -1..4. Authoritative tier membership. */
 	s32 tier;
-	/* Circular index of this task inside its tier array, or -1 if the
-	 * task is not currently linked into any tier (e.g. it is on a DSQ
-	 * and has already been unlinked, or it is the sanctuary occupant). */
+	/* Index of this task inside its tier array, or -1 if the task is not
+	 * currently linked into any tier (e.g. it is running, on a DSQ
+	 * awaiting dispatch, or being migrated). */
 	s32 slot;
 	/* CPU whose tier array currently owns this task. */
 	s32 cpu;
-	/* Whether this task is currently linked into tiers[cpu].tasks[tier].
+	/* Whether this task is currently linked into tiers[cpu].pids[tier].
 	 * Guards the unlink path against double removal. */
 	bool linked;
 	/* Explicit padding to 16 bytes for stable BTF layout. */
@@ -236,19 +236,20 @@ struct tls_task_ctx {
 /* Per-tier state                                                       */
 /* ------------------------------------------------------------------ */
 /*
- * One fixed-capacity ring of task pointers per (cpu, tier). The
- * architecture document calls for swap-and-pop removal so that demotion is
- * O(1); this layout supports that directly:
+ * One fixed-capacity array of task PIDs per (cpu, tier). The architecture
+ * document calls for swap-and-pop removal so that demotion is O(1); this
+ * layout supports that directly:
  *
- *   remove(i):  tasks[i] = tasks[--nr];  fix the moved task's slot index.
+ *   remove(i):  pids[i] = pids[--nr];  fix the moved task's slot index.
  *
- * Quota accounting is stored alongside so that the total ticket pool is a
- * pure function of `nr` and the compile-time weight table.
+ * PIDs are stored as s32 rather than raw task_struct pointers so the BPF
+ * verifier can resolve a trusted referenced pointer via bpf_task_from_pid()
+ * and release it via bpf_task_release().
  */
 struct tls_tier {
-	/* Task pointers, densely packed in [0, nr). */
-	struct task_struct *tasks[TLS_TIER_CAPACITY];
-	/* Number of live entries in `tasks`. */
+	/* Task PIDs, densely packed in [0, nr). */
+	s32 pids[TLS_TIER_CAPACITY];
+	/* Number of live entries in `pids`. */
 	u32 nr;
 	/* head/tail are unused by the swap-and-pop discipline and are kept
 	 * only so that a future FIFO ordering change does not reshape the
@@ -325,15 +326,6 @@ struct tls_cpu_ctx {
 	u64 last_balance_ns;		/* last load-balance attempt */
 	u64 last_slice_start_ns;	/* for slice accounting */
 
-	/* --- accounting --- */
-	u64 selections;			/* lottery draws performed */
-	u64 draws_with_empty_pool;	/* draws that found total_tickets == 0 */
-	u64 steals_attempted;
-	u64 steals_completed;
-	u64 rotations;
-	u64 sanctuary_entries;
-	u64 sanctuary_overruns;		/* Tier -1 budget exceeded */
-	u64 kicks;			/* idle-CPU kicks issued */
 	u32 rotation_epoch;		/* increments on every rotation */
 	u32 __pad0;
 };
@@ -402,7 +394,7 @@ struct tls_tunables {
  *
  *   sizeof(struct tls_cpu_ctx) * 256
  *
- * with TLS_TIER_CAPACITY == 512 this is roughly 6 MiB. Reduce
+ * with TLS_TIER_CAPACITY == 512 this is roughly 3 MiB. Reduce
  * TLS_TIER_CAPACITY first if the verifier or the machine complains.
  */
 #define TLS_CPU_CTX_BYTES \

@@ -52,11 +52,11 @@
  * For every (cpu, tier_id):
  *
  *   I1. tiers[slot].nr <= TLS_TIER_CAPACITY
- *   I2. tiers[slot].tasks[0 .. nr) are non-NULL and densely packed
- *   I3. for each i in [0, nr): task_ctx(tasks[i])->slot == i
- *                             && task_ctx(tasks[i])->tier == tier_id
- *                             && task_ctx(tasks[i])->cpu  == cpu
- *                             && task_ctx(tasks[i])->linked == true
+ *   I2. tiers[slot].pids[0 .. nr) are positive PIDs and densely packed
+ *   I3. for each i in [0, nr): task_ctx(pids[i])->slot == i
+ *                             && task_ctx(pids[i])->tier == tier_id
+ *                             && task_ctx(pids[i])->cpu  == cpu
+ *                             && task_ctx(pids[i])->linked == true
  *   I4. a task appears in at most one (cpu, tier_id) array across the whole
  *       machine
  *   I5. tier_id == TIER_SANCTUARY is never used with the array push/remove
@@ -118,8 +118,7 @@ static __always_inline u32 tls_tier_slot(s32 tier_id)
  */
 static __always_inline void tls_recount_tickets(struct tls_cpu_ctx *cpu_ctx);
 static __always_inline void tls_update_load_factor(struct tls_cpu_ctx *cpu_ctx);
-static __always_inline struct task_struct *
-tls_sanctuary_task(struct tls_cpu_ctx *cpu_ctx);
+static __always_inline s32 tls_sanctuary_pid(struct tls_cpu_ctx *cpu_ctx);
 static __always_inline bool tls_sanctuary_clear(struct tls_cpu_ctx *cpu_ctx);
 
 /*
@@ -174,7 +173,7 @@ static __always_inline u64 tls_tickets_of_tier(struct tls_cpu_ctx *cpu_ctx,
  *
  * NOTE for the implementer: cpu_ctx->weights[] is live state, not a constant
  * table. It exists so that the 150 ms starvation rotation can be applied by
- * permuting four u32 values instead of relocating task pointers, which is
+ * permuting four u32 values instead of relocating task entries, which is
  * what makes the rotation O(1) and free of per-task bookkeeping. The
  * rotation itself is policy and therefore lives in tls_core.bpf.c; see
  * the TODO on tls_tick().
@@ -297,8 +296,9 @@ static __always_inline int tls_tier_push(struct tls_cpu_ctx *cpu_ctx,
 
 	slot = tls_tier_slot(tier_id);
 	tier = &cpu_ctx->tiers[slot];
+	idx = tier->nr;
 
-	if (tier->nr >= TLS_TIER_CAPACITY) {
+	if (idx >= TLS_TIER_CAPACITY) {
 		/*
 		 * The tier is full. Bump the counter before returning so that
 		 * `tls stats` shows the pressure even when the caller
@@ -312,8 +312,7 @@ static __always_inline int tls_tier_push(struct tls_cpu_ctx *cpu_ctx,
 		return -2;
 	}
 
-	idx = tier->nr;
-	tier->tasks[idx] = p;
+	tier->pids[idx] = p->pid;
 	tier->nr = idx + 1;
 
 	task_ctx = tls_task_ctx(p);
@@ -350,22 +349,28 @@ static __always_inline void tls_tier_remove_at(struct tls_cpu_ctx *cpu_ctx,
 	struct tls_task_ctx *moved;
 	struct tls_tier *tier;
 	struct task_struct *last;
-	u32 slot, last_idx;
+	u32 slot, nr, last_idx;
+	s32 last_pid;
 
 	if (!cpu_ctx || !tls_tier_valid(tier_id) || tier_id == TIER_SANCTUARY)
 		return;
 
 	slot = tls_tier_slot(tier_id);
 	tier = &cpu_ctx->tiers[slot];
+	nr = tier->nr;
 
-	if (idx >= tier->nr || tier->nr == 0)
+	if (nr == 0 || nr > TLS_TIER_CAPACITY || idx >= nr)
+		return;
+	if (idx >= TLS_TIER_CAPACITY)
 		return;
 
-	last_idx = tier->nr - 1;
-	last = tier->tasks[last_idx];
+	last_idx = nr - 1;
+	if (last_idx >= TLS_TIER_CAPACITY)
+		return;
 
-	tier->tasks[idx] = last;
-	tier->tasks[last_idx] = NULL;
+	last_pid = tier->pids[last_idx];
+	tier->pids[idx] = last_pid;
+	tier->pids[last_idx] = 0;
 	tier->nr = last_idx;
 
 	/*
@@ -373,10 +378,14 @@ static __always_inline void tls_tier_remove_at(struct tls_cpu_ctx *cpu_ctx,
 	 * element that moved is the one we just removed, so there is nothing
 	 * to repair.
 	 */
-	if (idx != last_idx && last) {
-		moved = tls_task_ctx(last);
-		if (moved)
-			moved->slot = (s32)idx;
+	if (idx != last_idx && last_pid > 0) {
+		last = bpf_task_from_pid(last_pid);
+		if (last) {
+			moved = tls_task_ctx(last);
+			if (moved)
+				moved->slot = (s32)idx;
+			bpf_task_release(last);
+		}
 	}
 
 	tls_recount_tickets(cpu_ctx);
@@ -406,13 +415,17 @@ static __always_inline bool tls_tier_remove_task(struct tls_cpu_ctx *cpu_ctx,
 	tier = &cpu_ctx->tiers[slot];
 
 	task_ctx = tls_task_ctx(p);
-	if (task_ctx && task_ctx->slot >= 0 && (u32)task_ctx->slot < tier->nr &&
-	    tier->tasks[task_ctx->slot] == p) {
-		tls_tier_remove_at(cpu_ctx, tier_id, (u32)task_ctx->slot);
-		task_ctx->linked = false;
-		task_ctx->slot = -1;
-		task_ctx->cpu = -1;
-		return true;
+	if (task_ctx && task_ctx->slot >= 0) {
+		u32 idx = (u32)task_ctx->slot;
+
+		if (idx < tier->nr && idx < TLS_TIER_CAPACITY &&
+		    tier->pids[idx] == p->pid) {
+			tls_tier_remove_at(cpu_ctx, tier_id, idx);
+			task_ctx->linked = false;
+			task_ctx->slot = -1;
+			task_ctx->cpu = -1;
+			return true;
+		}
 	}
 
 	return false;
@@ -456,20 +469,23 @@ static __always_inline bool tls_unlink(struct task_struct *p)
 	if (!cpu_ctx) {
 		task_ctx->linked = false;
 		task_ctx->slot = -1;
+		task_ctx->cpu = -1;
 		return false;
 	}
 
 	if (!tls_tier_valid(task_ctx->tier)) {
 		task_ctx->linked = false;
 		task_ctx->slot = -1;
+		task_ctx->cpu = -1;
 		return false;
 	}
 
 	if (task_ctx->tier == TIER_SANCTUARY) {
-		if (tls_sanctuary_task(cpu_ctx) == p)
+		if (tls_sanctuary_pid(cpu_ctx) == p->pid)
 			return tls_sanctuary_clear(cpu_ctx);
 		task_ctx->linked = false;
 		task_ctx->slot = -1;
+		task_ctx->cpu = -1;
 		return false;
 	}
 
@@ -523,7 +539,7 @@ static __always_inline u32 tls_cpu_nr_queued(s32 cpu)
  * strict-priority, so this is the predicate the enqueue path consults to
  * decide whether a normal task may be admitted at all.
  *
- * The sanctuary holds at most one task, tracked in tiers[slot].tasks[0];
+ * The sanctuary holds at most one task, tracked in tiers[slot].pids[0];
  * nr is therefore 0 or 1 and is the whole answer.
  */
 static __always_inline bool tls_sanctuary_busy(struct tls_cpu_ctx *cpu_ctx)
@@ -533,20 +549,19 @@ static __always_inline bool tls_sanctuary_busy(struct tls_cpu_ctx *cpu_ctx)
 	return cpu_ctx->tiers[tls_tier_slot(TIER_SANCTUARY)].nr != 0;
 }
 
-/* The sanctuary occupant, or NULL. */
-static __always_inline struct task_struct *
-tls_sanctuary_task(struct tls_cpu_ctx *cpu_ctx)
+/* The sanctuary occupant PID, or 0 if empty. */
+static __always_inline s32 tls_sanctuary_pid(struct tls_cpu_ctx *cpu_ctx)
 {
 	if (!cpu_ctx || cpu_ctx->tiers[tls_tier_slot(TIER_SANCTUARY)].nr == 0)
-		return NULL;
-	return cpu_ctx->tiers[tls_tier_slot(TIER_SANCTUARY)].tasks[0];
+		return 0;
+	return cpu_ctx->tiers[tls_tier_slot(TIER_SANCTUARY)].pids[0];
 }
 
 /*
  * Admit `p` into this CPU's sanctuary lane (Tier -1). Holds at most one task.
  *
  * Returns:
- *   0   on success, task linked into tiers[slot(TIER_SANCTUARY)].tasks[0]
+ *   0   on success, task linked into tiers[slot(TIER_SANCTUARY)].pids[0]
  *  -1   if cpu_ctx or p is NULL
  *  -2   if the sanctuary lane is already occupied
  */
@@ -563,7 +578,7 @@ static __always_inline int tls_sanctuary_enter(struct tls_cpu_ctx *cpu_ctx,
 	if (tier->nr != 0)
 		return -2;
 
-	tier->tasks[0] = p;
+	tier->pids[0] = p->pid;
 	tier->nr = 1;
 
 	task_ctx = tls_task_ctx(p);
@@ -574,7 +589,6 @@ static __always_inline int tls_sanctuary_enter(struct tls_cpu_ctx *cpu_ctx,
 		task_ctx->linked = true;
 	}
 
-	cpu_ctx->sanctuary_entries++;
 	tls_stat_inc(TLS_STAT_SANCTUARY_ENTRIES);
 	tls_update_load_factor(cpu_ctx);
 	return 0;
@@ -592,6 +606,7 @@ static __always_inline bool tls_sanctuary_clear(struct tls_cpu_ctx *cpu_ctx)
 	struct tls_task_ctx *task_ctx;
 	struct tls_tier *tier;
 	struct task_struct *p;
+	s32 pid;
 
 	if (!cpu_ctx)
 		return false;
@@ -600,16 +615,20 @@ static __always_inline bool tls_sanctuary_clear(struct tls_cpu_ctx *cpu_ctx)
 	if (tier->nr == 0)
 		return false;
 
-	p = tier->tasks[0];
-	tier->tasks[0] = NULL;
+	pid = tier->pids[0];
+	tier->pids[0] = 0;
 	tier->nr = 0;
 
-	if (p) {
-		task_ctx = tls_task_ctx(p);
-		if (task_ctx) {
-			task_ctx->linked = false;
-			task_ctx->slot = -1;
-			task_ctx->cpu = -1;
+	if (pid > 0) {
+		p = bpf_task_from_pid(pid);
+		if (p) {
+			task_ctx = tls_task_ctx(p);
+			if (task_ctx) {
+				task_ctx->linked = false;
+				task_ctx->slot = -1;
+				task_ctx->cpu = -1;
+			}
+			bpf_task_release(p);
 		}
 	}
 

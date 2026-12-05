@@ -8,6 +8,25 @@
  */
 
 /*
+ * tls_xorshift_next - advance the per-CPU Xorshift64 PRNG state and return a
+ * 32-bit uniform value for tls_scale_to_pool().
+ */
+static __always_inline u32 tls_xorshift_next(struct tls_cpu_ctx *cpu_ctx)
+{
+	u64 x = cpu_ctx->prng_state;
+
+	if (x == 0)
+		x = 0x9e3779b97f4a7c15ULL;
+
+	x ^= x << 13;
+	x ^= x >> 7;
+	x ^= x << 17;
+	cpu_ctx->prng_state = x;
+
+	return (u32)(x >> 32);
+}
+
+/*
  * tls_is_sanctuary_task - classify whether a task belongs in Tier -1
  * (TIER_SANCTUARY) for bottom-half interrupt / async I/O servicing.
  */
